@@ -1,26 +1,54 @@
 // @ts-ignore Node.js crypto is available at runtime; this project is missing its Node type definitions.
 import crypto from 'crypto';
+import { db } from '../db/index.js';
+import {
+  deriveKey,
+  encryptWithKey,
+  decryptWithKey,
+  createTransactionHash,
+  SALT_LENGTH
+} from './cryptoCore.js';
 
-const ALGORITHM = 'aes-256-gcm';
-const IV_LENGTH = 12; // Standard for GCM
-const KEY_LENGTH = 32;
-const ITERATIONS = 100000;
+export { createTransactionHash };
+
+const SALT_SETTING_KEY = 'crypto_salt';
+
+// Legacy salt used by earlier versions. Kept only to decrypt data that was
+// encrypted before per-installation salts were introduced.
+const LEGACY_SALT = 'capital_fixed_session_salt_2026';
 
 // In-Memory master password session cache (strictly stored in RAM while app is unlocked)
-let inMemoryMasterKey: ReturnType<typeof crypto.pbkdf2Sync> | null = null;
+let inMemoryMasterKey: Buffer | null = null;
+let inMemoryMasterPassword: string | null = null;
+
+/**
+ * Return this installation's random PBKDF2 salt, creating it on first use.
+ * A per-installation salt prevents precomputed rainbow-table attacks that a
+ * hard-coded constant would allow.
+ */
+function getOrCreateSalt(): Buffer {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(SALT_SETTING_KEY) as
+    | { value: string }
+    | undefined;
+
+  if (row?.value) {
+    return Buffer.from(row.value, 'hex');
+  }
+
+  const salt = crypto.randomBytes(SALT_LENGTH);
+  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+    SALT_SETTING_KEY,
+    salt.toString('hex')
+  );
+  return salt;
+}
 
 /**
  * Cache master password key in RAM after successful login
  */
 export function setInMemoryMasterPassword(masterPasswordPlain: string): void {
-  // Derive a strong 256-bit key using PBKDF2
-  inMemoryMasterKey = crypto.pbkdf2Sync(
-    masterPasswordPlain,
-    'capital_fixed_session_salt_2026',
-    ITERATIONS,
-    KEY_LENGTH,
-    'sha256'
-  );
+  inMemoryMasterPassword = masterPasswordPlain;
+  inMemoryMasterKey = deriveKey(masterPasswordPlain, getOrCreateSalt());
 }
 
 /**
@@ -31,6 +59,7 @@ export function clearInMemoryMasterPassword(): void {
     inMemoryMasterKey.fill(0); // Zero out memory
     inMemoryMasterKey = null;
   }
+  inMemoryMasterPassword = null;
 }
 
 /**
@@ -38,6 +67,16 @@ export function clearInMemoryMasterPassword(): void {
  */
 export function isMasterKeyAvailable(): boolean {
   return inMemoryMasterKey !== null;
+}
+
+function resolveKey(customPassword?: string): Buffer {
+  if (customPassword) {
+    return deriveKey(customPassword, getOrCreateSalt());
+  }
+  if (inMemoryMasterKey) {
+    return inMemoryMasterKey;
+  }
+  throw new Error('Master key is not available in memory. Please unlock the app first.');
 }
 
 /**
@@ -49,32 +88,13 @@ export function encryptCredentials(plainData: Record<string, any>, customPasswor
   iv: string;
   tag: string;
 } {
-  let key: Uint8Array;
-  if (customPassword) {
-    key = crypto.pbkdf2Sync(customPassword, 'capital_fixed_session_salt_2026', ITERATIONS, KEY_LENGTH, 'sha256');
-  } else if (inMemoryMasterKey) {
-    key = inMemoryMasterKey;
-  } else {
-    throw new Error('Master key is not available in memory. Please unlock the app first.');
-  }
-
-  const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
-
-  const jsonStr = JSON.stringify(plainData);
-  let encrypted = cipher.update(jsonStr, 'utf8', 'hex');
-  encrypted += cipher.final('hex');
-  const tag = cipher.getAuthTag().toString('hex');
-
-  return {
-    encryptedData: encrypted,
-    iv: iv.toString('hex'),
-    tag
-  };
+  return encryptWithKey(resolveKey(customPassword), plainData);
 }
 
 /**
  * Decrypt sensitive bank credentials strictly in memory.
+ * Falls back to the legacy fixed salt so credentials encrypted by older
+ * versions keep working after the upgrade.
  */
 export function decryptCredentials(
   encryptedData: string,
@@ -82,37 +102,18 @@ export function decryptCredentials(
   tagHex: string,
   customPassword?: string
 ): Record<string, any> {
-  let key: Uint8Array;
-  if (customPassword) {
-    key = crypto.pbkdf2Sync(customPassword, 'capital_fixed_session_salt_2026', ITERATIONS, KEY_LENGTH, 'sha256');
-  } else if (inMemoryMasterKey) {
-    key = inMemoryMasterKey;
-  } else {
-    throw new Error('Master key is not available in memory. Please unlock the app first.');
+  try {
+    return decryptWithKey(resolveKey(customPassword), encryptedData, ivHex, tagHex);
+  } catch (err) {
+    const legacyPassword = customPassword ?? inMemoryMasterPassword;
+    if (legacyPassword === null) {
+      throw err;
+    }
+    const legacyKey = deriveKey(legacyPassword, Buffer.from(LEGACY_SALT, 'utf8'));
+    try {
+      return decryptWithKey(legacyKey, encryptedData, ivHex, tagHex);
+    } catch {
+      throw err;
+    }
   }
-
-  const iv = Uint8Array.from(ivHex.match(/.{2}/g) ?? [], byte => parseInt(byte, 16));
-  const tag = Uint8Array.from(tagHex.match(/.{2}/g) ?? [], byte => parseInt(byte, 16));
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-  decipher.setAuthTag(tag);
-
-  let decrypted = decipher.update(encryptedData, 'hex', 'utf8');
-  decrypted += decipher.final('utf8');
-
-  return JSON.parse(decrypted);
-}
-
-/**
- * Generate a deterministic hash for deduplication of transactions.
- * Uses provider, account, identifier, date, and amount.
- */
-export function createTransactionHash(
-  provider: string,
-  originalId: string | number,
-  date: string,
-  amount: number,
-  description: string
-): string {
-  const data = `${provider}|${originalId || ''}|${date}|${amount.toFixed(2)}|${description.trim()}`;
-  return crypto.createHash('sha256').update(data).digest('hex');
 }

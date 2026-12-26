@@ -104,3 +104,4 @@ export function categorizeTransaction(title: string, amount: number): { category
 
   return { category: 'קניות ובילוי', icon: 'shopping-bag' };
 }
+
